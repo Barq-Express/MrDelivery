@@ -5478,15 +5478,31 @@ function TasksModule({ db, mode }) {
 }
 
 // حقل نص يحفظ محلياً أثناء الكتابة، ويرسل القيمة عند الخروج من الحقل (يمنع اختفاء الأرقام وتكرارها من التأخير بين الحفظ والكتابة)
-function DraftInput({ value, onCommit, ...rest }) {
+function DraftInput({ value, onCommit, onLive, ...rest }) {
   const [v, setV] = useState(value || "");
-  useEffect(() => { setV(value || ""); }, [value]);
+  const focused = useRef(false);
+  const pending = useRef(null); // آخر قيمة أرسلناها وما رجعت من السيرفر بعد
+  const pendingAt = useRef(0);
+  useEffect(() => {
+    const incoming = value || "";
+    if (focused.current) return; // لا نكتب فوق الخانة والموظف يكتب
+    if (pending.current !== null) {
+      if (incoming === pending.current || Date.now() - pendingAt.current > 15000) pending.current = null;
+      else return; // نسخة قديمة وصلت من السيرفر قبل الحفظ، نتجاهلها
+    }
+    setV(incoming);
+  }, [value]);
   return (
     <input
+      autoComplete="off"
       {...rest}
       value={v}
-      onChange={(e) => setV(e.target.value)}
-      onBlur={() => { if (v !== (value || "")) onCommit(v); }}
+      onFocus={() => { focused.current = true; }}
+      onChange={(e) => { setV(e.target.value); if (onLive) onLive(e.target.value); }}
+      onBlur={() => {
+        focused.current = false;
+        if (v !== (value || "")) { pending.current = v; pendingAt.current = Date.now(); onCommit(v); }
+      }}
       onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
     />
   );
@@ -5597,7 +5613,11 @@ function RegistrationModule({ db, save: saveRaw, user, onRefresh, readOnly = fal
     save({ ...db, riders: rid ? db.riders.filter((x) => x.id !== rid) : db.riders, registrations: regs.map((x) => (x.id === r.id ? { ...x, converted: false, convertedAt: null, convertedRiderId: null } : x)) });
   };
   const [coSel, setCoSel] = useState({}); // الشركة اللي يتحوّل لها المندوب (لكل طلب)
-  const convert = (r) => {
+  const [cred, setCred] = useState({}); // القيم المكتوبة الآن في Driver ID / Password (قبل وصولها للسيرفر)
+  const setCredF = (id, k, val) => setCred((c) => ({ ...c, [id]: { ...(c[id] || {}), [k]: val } }));
+  const withCred = (r) => ({ ...r, ...(cred[r.id] || {}) });
+  const convert = (r0) => {
+    const r = withCred(r0);
     if (!regStepsDone(r)) return;
     // التحويل ما يصير إلا بعد إدخال الـ ID والباسوورد، والمندوب دائماً تحت سنونو
     if (!r.driverId || !r.password) return alert(tr("أدخل الـ ID والباسوورد أولاً قبل التحويل"));
@@ -5609,7 +5629,7 @@ function RegistrationModule({ db, save: saveRaw, user, onRefresh, readOnly = fal
     };
     const pickRA = makeAgentPicker(db, rider.company); const riderA = { ...rider, codAgent: rider.codAgent || pickRA() };
     // تحديث محلي فوري + كتابة موجّهة ذرّية (تتفادى فشل حفظ كل البيانات)
-    save({ ...db, riders: [...db.riders, riderA], registrations: regs.map((x) => (x.id === r.id ? { ...x, converted: true, convertedAt: todayStr(), convertedRiderId: riderA.id } : x)) });
+    save({ ...db, riders: [...db.riders, riderA], registrations: regs.map((x) => (x.id === r.id ? { ...x, driverId: r.driverId, password: r.password, converted: true, convertedAt: todayStr(), convertedRiderId: riderA.id } : x)) });
     if (!readOnly) supabase.rpc("convert_registration", { p_reg_id: r.id, p_rider: riderA }).then(({ error }) => {
       if (error) alert(tr("تعذّر حفظ الاعتماد، حاول مرة أخرى"));
     });
@@ -5785,8 +5805,8 @@ function RegistrationModule({ db, save: saveRaw, user, onRefresh, readOnly = fal
                 {r.needsFix && <Field label={t("وش المطلوب تصحيحه؟ (مثلاً صورة غير واضحة)", "What needs fixing? (e.g. unclear photo)")}><DraftInput className={inputCls} value={r.fixNote || ""} onCommit={(val) => upd(r.id, { fixNote: val })} /></Field>}
               </div>
               <div className="grid md:grid-cols-3 gap-2 mt-3">
-                <Field label="Password"><DraftInput className={inputCls} dir="ltr" value={r.password || ""} onCommit={(val) => upd(r.id, { password: val })} /></Field>
-                <Field label="Driver ID"><DraftInput className={inputCls} dir="ltr" value={r.driverId || ""} onCommit={(val) => upd(r.id, { driverId: val })} /></Field>
+                <Field label="Password"><DraftInput className={inputCls} dir="ltr" name={"reg-pw-" + r.id} autoComplete="new-password" value={r.password || ""} onLive={(val) => setCredF(r.id, "password", val)} onCommit={(val) => upd(r.id, { password: val })} /></Field>
+                <Field label="Driver ID"><DraftInput className={inputCls} dir="ltr" name={"reg-did-" + r.id} value={r.driverId || ""} onLive={(val) => setCredF(r.id, "driverId", val)} onCommit={(val) => upd(r.id, { driverId: val })} /></Field>
               </div>
             </div>
 
@@ -5800,7 +5820,7 @@ function RegistrationModule({ db, save: saveRaw, user, onRefresh, readOnly = fal
               </div>
               {r.converted
                 ? <div className="flex items-center gap-2 flex-wrap"><Pill color="#0f9d58">{t("تم التحويل إلى مندوب ✓", "Converted to driver ✓")}</Pill>{!readOnly && <button onClick={() => undoConvert(r)} className="text-xs font-semibold text-amber-700 underline">{t("تراجع عن التحويل", "Undo conversion")}</button>}</div>
-                : (!readOnly && !r.rejected && <span className="inline-flex items-center gap-2 flex-wrap"><Btn kind={regStepsDone(r) && r.driverId && r.password ? "success" : "ghost"} onClick={() => convert(r)} disabled={!regStepsDone(r) || !r.driverId || !r.password}><CheckCircle2 size={16} /> Convert to Driver</Btn></span>)}
+                : (!readOnly && !r.rejected && <span className="inline-flex items-center gap-2 flex-wrap"><Btn kind={regStepsDone(r) && withCred(r).driverId && withCred(r).password ? "success" : "ghost"} onClick={() => convert(r)} disabled={!regStepsDone(r) || !withCred(r).driverId || !withCred(r).password}><CheckCircle2 size={16} /> Convert to Driver</Btn></span>)}
             </div>
             {!r.converted && !regStepsDone(r) && <p className="text-xs text-slate-400 text-left">{t("أكمل جميع الخطوات لتفعيل التحويل.", "Complete all steps to enable conversion.")}</p>}
           </div>
